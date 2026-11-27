@@ -1,0 +1,13 @@
+ReCal-VLA
+Copyright 2026 The ReCal-VLA Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It does not include third-party source code. scripts/setup.sh downloads the following projects from
+their official repositories and applies the changes in patches/:
+
+- RLinf (https://github.com/RLinf/RLinf), Apache License 2.0, Copyright The RLinf Authors.
+  patches/base_framework.patch modifies some of its files; they keep their license and copyright notices.
+  Its hunk on rlinf/scheduler/collective/multi_channel_pg.py is a backport of an upstream fix (RLinf/RLinf#1645).
+- diffsynth-studio, RLinf fork (https://github.com/RLinf/diffsynth-studio), Apache License 2.0.
+  patches/wm_trainer.patch changes one line of it.

@@ -1,0 +1,15 @@
+ReCal-VLA change to the world-model trainer at the pinned commit (see scripts/setup.sh).
+
+diff --git a/diffsynth/trainers/utils.py b/diffsynth/trainers/utils.py
+index 797f40b..7852044 100644
+--- a/diffsynth/trainers/utils.py
++++ b/diffsynth/trainers/utils.py
+@@ -426,7 +426,7 @@
+             if np.random.rand() < 0.95:
+                 # 95% 随机采样
+                 if T >256:
+-                    start_idx = np.random.randint(0, 250)
++                    start_idx = np.random.randint(0, min(250, T - self.num_frames + 2))  # keep the clip inside the episode (T=257 dumps)
+                 else:
+                     start_idx = np.random.randint(0, T - self.num_frames + 2)
+ 

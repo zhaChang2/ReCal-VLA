@@ -1,0 +1,40 @@
+# Copyright 2026 The ReCal-VLA Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# ReCal-VLA on LIBERO-Spatial. Everything else is in recal_grpo_openvlaoft_base.yaml.
+# Paths: export RECAL_ASSETS=<assets dir from scripts/download_assets.sh> (see README).
+
+defaults:
+  - env/hybrid_libero_spatial@env.train
+  - env/libero_spatial@env.eval
+  - model/openvla_oft@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - recal_grpo_openvlaoft_base
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+runner:
+  logger:
+    experiment_name: "recal_libero_spatial"
+
+env:
+  train:
+    wm:
+      wan_wm_hf_ckpt_path: ${oc.env:RECAL_ASSETS}/wm/spatial
+
+rollout:
+  model:
+    model_path: ${oc.env:RECAL_ASSETS}/sft/spatial/
+
+actor:
+  model:
+    model_path: ${oc.env:RECAL_ASSETS}/sft/spatial/
+    unnorm_key: libero_spatial_no_noops

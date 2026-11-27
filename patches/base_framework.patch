@@ -1,0 +1,886 @@
+ReCal-VLA changes to the base framework at the pinned commit (see scripts/setup.sh).
+The modified files keep their original license and copyright notices.
+
+diff --git a/rlinf/envs/__init__.py b/rlinf/envs/__init__.py
+index 7457c49..90851e9 100644
+--- a/rlinf/envs/__init__.py
++++ b/rlinf/envs/__init__.py
+@@ -37,6 +37,7 @@ class SupportedEnvType(Enum):
+     HABITAT = "habitat"
+     OPENSORAWM = "opensora_wm"
+     WANWM = "wan_wm"
++    HYBRID_LIBERO_WAN = "hybrid_libero_wan"
+     GENESIS = "genesis"
+     EMBODICHAIN = "embodichain"
+     ROBOVERSE = "roboverse"
+@@ -139,6 +140,10 @@ def get_env_cls(env_type: str, env_cfg=None):
+         from rlinf.envs.world_model.world_model_wan_env import WanEnv
+ 
+         return WanEnv
++    elif env_type == SupportedEnvType.HYBRID_LIBERO_WAN:
++        from recal_vla.envs.hybrid_env import HybridLiberoWanEnv
++
++        return HybridLiberoWanEnv
+     elif env_type == SupportedEnvType.EMBODICHAIN:
+         from rlinf.envs.embodichain.embodichain_env import EmbodiChainEnv
+ 
+diff --git a/rlinf/envs/action_utils.py b/rlinf/envs/action_utils.py
+index b15f0c2..dedb50f 100644
+--- a/rlinf/envs/action_utils.py
++++ b/rlinf/envs/action_utils.py
+@@ -337,7 +337,7 @@ def prepare_actions(
+         raw_chunk_actions = raw_chunk_actions.numpy()
+ 
+     env_type = SupportedEnvType(env_type)
+-    if env_type == SupportedEnvType.LIBERO:
++    if env_type in (SupportedEnvType.LIBERO, SupportedEnvType.HYBRID_LIBERO_WAN):
+         chunk_actions = prepare_actions_for_libero(
+             raw_chunk_actions=raw_chunk_actions,
+             model_type=model_type,
+diff --git a/rlinf/envs/libero/libero_env.py b/rlinf/envs/libero/libero_env.py
+index b6fc201..8d8ae51 100644
+--- a/rlinf/envs/libero/libero_env.py
++++ b/rlinf/envs/libero/libero_env.py
+@@ -126,6 +126,24 @@ else:
+ _repoint_libero_config(_libero_core)
+ 
+ 
++def draw_states_by_task(generator, candidates, task_of_candidate, task_prob, size):
++    """Task-weighted training draw: a task by `task_prob` (over the tasks that have candidate states), then one
++    of that task's candidate reset-state ids uniformly. All randomness comes from `generator`."""
++    candidates = np.asarray(candidates)
++    task_of_candidate = np.asarray(task_of_candidate)
++    prob = np.asarray(task_prob, dtype=float).copy()
++    present = np.zeros(len(prob), dtype=bool)
++    present[np.unique(task_of_candidate)] = True
++    prob[~present] = 0.0
++    assert prob.sum() > 0, "task_prob puts no weight on a task that has states"
++    tasks = generator.choice(len(prob), size=size, p=prob / prob.sum())
++    out = np.empty(size, dtype=np.int64)
++    for i, t in enumerate(tasks):
++        pool = candidates[task_of_candidate == t]
++        out[i] = pool[int(generator.integers(len(pool)))]
++    return out
++
++
+ class LiberoEnv(gym.Env):
+     def __init__(self, cfg, num_envs, seed_offset, total_num_processes, worker_info):
+         self.seed_offset = seed_offset
+@@ -291,6 +309,7 @@ class LiberoEnv(gym.Env):
+ 
+         task_descriptions = []
+         pert_init_folders = []
++        group_pick = {}
+         if env_idx is None:
+             env_idx = np.arange(self.num_envs)
+ 
+@@ -363,7 +382,11 @@ class LiberoEnv(gym.Env):
+                                 (self.seed + idx_offset) % len(all_candidates)
+                             ]
+                         else:
+-                            final_path = self._generator.choice(all_candidates)
++                            # LIBERO-PRO training: one perturbation per GRPO group (members share the scene)
++                            gid = env_id // self.group_size
++                            if gid not in group_pick:
++                                group_pick[gid] = self._generator.choice(all_candidates)
++                            final_path = group_pick[gid]
+ 
+             elif variant == "plus":
+                 plus_suffix = raw_suffix.replace(".bddl", "") if raw_suffix else None
+@@ -517,11 +540,21 @@ class LiberoEnv(gym.Env):
+             self._get_task_and_trial_ids_from_reset_state_ids(self.reset_state_ids)
+         )
+ 
++    def set_task_prob(self, task_prob):
++        """Task-weighted training draws: a task by `task_prob`, then one of its states uniformly. The candidate
++        states are the ones the uniform draw uses. Draws made before this call (the first state) stay uniform."""
++        cand = (self._valid_reset_state_ids if self._valid_reset_state_ids is not None
++                else np.arange(self.total_num_group_envs))
++        tasks = self._get_task_and_trial_ids_from_reset_state_ids(cand)[0]
++        self._task_draw = (np.asarray(cand), np.asarray(tasks), np.asarray(task_prob, dtype=float))
++
+     def _get_random_reset_state_ids(self, num_reset_states):
+         if self.specific_reset_id is not None:
+             reset_state_ids = self.specific_reset_id * np.ones(
+                 (num_reset_states,), dtype=int
+             )
++        elif getattr(self, "_task_draw", None) is not None:
++            reset_state_ids = draw_states_by_task(self._generator, *self._task_draw, num_reset_states)
+         elif self._valid_reset_state_ids is not None:
+             indices = self._generator.integers(
+                 low=0, high=len(self._valid_reset_state_ids), size=(num_reset_states,)
+diff --git a/rlinf/envs/utils.py b/rlinf/envs/utils.py
+index 55cbeb7..8221e6c 100644
+--- a/rlinf/envs/utils.py
++++ b/rlinf/envs/utils.py
+@@ -50,12 +50,27 @@ def get_env_attr(env, name: str, default: Any = None) -> Any:
+     Returns:
+         The resolved attribute, or ``default`` if it cannot be found.
+     """
+-    if hasattr(env, "get_wrapper_attr"):
++    current_env = env
++    visited_env_ids = set()
++
++    while current_env is not None and id(current_env) not in visited_env_ids:
++        visited_env_ids.add(id(current_env))
++
++        get_wrapper_attr = getattr(current_env, "get_wrapper_attr", None)
++        if callable(get_wrapper_attr):
++            try:
++                return get_wrapper_attr(name)
++            except AttributeError:
++                # Some wrappers contain non-Gym envs. Gymnasium's helper cannot
++                # traverse those, so continue through the explicit ``env`` chain.
++                pass
++
+         try:
+-            return env.get_wrapper_attr(name)
++            return getattr(current_env, name)
+         except AttributeError:
+-            return default
+-    return getattr(env, name, default)
++            current_env = getattr(current_env, "env", None)
++
++    return default
+ 
+ 
+ def to_tensor(
+diff --git a/rlinf/envs/world_model/world_model_wan_env.py b/rlinf/envs/world_model/world_model_wan_env.py
+index f95fa60..759273c 100644
+--- a/rlinf/envs/world_model/world_model_wan_env.py
++++ b/rlinf/envs/world_model/world_model_wan_env.py
+@@ -22,7 +22,11 @@ import numpy as np
+ import torch
+ import torch.nn.functional as F
+ import torchvision.transforms as transforms
+-from diffsynth.models.reward_model import ResnetRewModel, TaskEmbedResnetRewModel
++from diffsynth.models.reward_model import (
++    ResnetRewModel,
++    RewModel_TaskEmbed_only4libero10,
++    TaskEmbedResnetRewModel,
++)
+ from diffsynth.pipelines.wan_video_new import ModelConfig, WanVideoPipeline
+ from PIL import Image
+ 
+@@ -61,6 +65,12 @@ class WanEnv(BaseWorldEnv):
+         # Model hyperparameters
+         self.num_inference_steps = cfg.num_inference_steps
+         self.chunk = cfg.chunk  # Ta = 8
++        if cfg.max_episode_steps <= 0 or cfg.max_episode_steps % self.chunk != 0:
++            raise ValueError("max_episode_steps must be a positive multiple of chunk")
++        # Episodes finish independently even though inference runs as a batch.
++        self.elapsed_steps = torch.zeros(
++            self.num_envs, dtype=torch.long, device=self.device
++        )
+         self.condition_frame_length = cfg.condition_frame_length  # To = 5
+         self.num_frames = cfg.num_frames  # Total number of frames to encode = 13
+         assert self.num_frames == self.condition_frame_length + self.chunk, (
+@@ -116,7 +126,29 @@ class WanEnv(BaseWorldEnv):
+ 
+         self._is_offloaded = False
+ 
++    def resize_batch(self, num_envs):
++        # Only called between complete hybrid rollouts; keep the loaded WM/RM weights.
++        if num_envs == self.num_envs:
++            return
++        if num_envs <= 0:
++            raise ValueError("hybrid resizing requires a positive batch size")
++        self.num_envs = int(num_envs)
++        self.num_group = self.num_envs // self.group_size
++        self.current_obs = None
++        self.prev_step_reward = torch.zeros(self.num_envs, device=self.device)
++        self.elapsed_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
++        self._init_metrics()
++        self.task_descriptions = [""] * self.num_envs
++        self.init_ee_poses = [None] * self.num_envs
++        self.image_queue = [[None] * self.condition_frame_length for _ in range(self.num_envs)]
++        self.condition_action = torch.zeros(self.num_envs, self.condition_frame_length, 7)
++        self.is_start = False
++
+     def _build_dataset(self, cfg):
++        if cfg.initial_image_path is None:
++            # No start-frame bank (the Long WM ships none): the hybrid env sets the
++            # dataset from the simulator frames at every reset.
++            return _NoStartFrames()
+         return NpyTrajectoryDatasetWrapper(
+             cfg.initial_image_path, enable_kir=self.enable_kir
+         )
+@@ -144,6 +176,13 @@ class WanEnv(BaseWorldEnv):
+                 checkpoint_path=self.cfg.reward_model.from_pretrained,
+                 task_suite_name=self.cfg.task_suite_name,
+             )
++        elif self.cfg.reward_model.type == "TaskEmbedLibero10":
++            # LIBERO-10: six group checkpoints under <from_pretrained>/group_<1..6>/
++            rew_model = RewModel_TaskEmbed_only4libero10(
++                checkpoint_path=self.cfg.reward_model.from_pretrained,
++                task_suite_name=self.cfg.task_suite_name,
++                device=str(self.device),
++            )
+         else:
+             raise ValueError(f"Unknown reward model type: {self.cfg.reward_model.type}")
+         return rew_model
+@@ -164,15 +203,17 @@ class WanEnv(BaseWorldEnv):
+             if self.record_metrics:
+                 self.success_once[mask] = False
+                 self.returns[mask] = 0
+-            # self._elapsed_steps = 0
++            self.elapsed_steps[mask] = 0
+         else:
+             self.prev_step_reward[:] = 0
+             if self.record_metrics:
+                 self.success_once[:] = False
+                 self.returns[:] = 0.0
+-            self._elapsed_steps = 0
++            self.elapsed_steps.zero_()
+ 
+     def _record_metrics(self, step_reward, terminations, infos):
++        if not self.record_metrics:
++            return infos
+         episode_info = {}
+         self.returns += step_reward
+         # Update success_once based on terminations
+@@ -185,32 +226,24 @@ class WanEnv(BaseWorldEnv):
+             self.success_once = self.success_once | terminations_tensor
+         episode_info["success_once"] = self.success_once.clone()
+         episode_info["return"] = self.returns.clone()
+-        episode_info["episode_len"] = torch.full(
+-            (self.num_envs,),
+-            self.elapsed_steps,
+-            dtype=torch.float32,
+-            device=self.device,
+-        )
++        episode_info["episode_len"] = self.elapsed_steps.float().clone()
+         episode_info["reward"] = episode_info["return"] / episode_info["episode_len"]
+         infos["episode"] = episode_info
+         return infos
+ 
+     def _calc_step_reward(self, chunk_rewards):
+-        """Calculate step reward"""
+-        reward_diffs = torch.zeros(
+-            (self.num_envs, self.chunk), dtype=torch.float32, device=self.device
+-        )
+-        for i in range(self.chunk):
+-            reward_diffs[:, i] = (
+-                self.cfg.reward_coef * chunk_rewards[:, i] - self.prev_step_reward
+-            )
+-            self.prev_step_reward = self.cfg.reward_coef * chunk_rewards[:, i]
+-
+-        if self.use_rel_reward:
+-            return reward_diffs
+-        else:
++        """Calculate per-frame reward deltas within an action chunk."""
++        if not self.use_rel_reward:
+             return chunk_rewards
+ 
++        scaled_rewards = self.cfg.reward_coef * chunk_rewards
++        reward_diffs = torch.zeros_like(scaled_rewards, dtype=torch.float32)
++        for i in range(self.chunk):
++            current_reward = scaled_rewards[:, i]
++            reward_diffs[:, i] = current_reward - self.prev_step_reward
++            self.prev_step_reward = current_reward
++        return reward_diffs
++
+     def _estimate_success_from_rewards(self, chunk_rewards):
+         """
+         Estimate success (terminations) based on reward values.
+@@ -249,19 +282,46 @@ class WanEnv(BaseWorldEnv):
+         self,
+         *,
+         seed: Optional[Union[int, list[int]]] = None,
+-        options: Optional[dict] = {},
++        options: Optional[dict] = None,
+         episode_indices: Optional[Union[np.ndarray, torch.Tensor]] = None,
++        env_idx: Optional[Union[list[int], np.ndarray, torch.Tensor]] = None,
+     ):
++        """Reset selected environments, preserving all other episode state.
++
++        Args:
++            seed: Optional seed for selecting dataset episodes.
++            options: Optional reset options; supports ``env_idx``.
++            episode_indices: Dataset episode IDs, one per selected environment.
++            env_idx: Environment IDs to reset. None resets the whole batch.
++
++        Returns:
++            Full-batch observations and reset info, as required by EnvWorker.
++        """
+         self.onload()
+-        self.elapsed_steps = 0
++        if env_idx is None and options is not None:
++            env_idx = options.get("env_idx")
++        reset_all = env_idx is None
++        if reset_all:
++            env_idx = torch.arange(self.num_envs, device=self.device)
++        else:
++            env_idx = torch.as_tensor(env_idx, device=self.device, dtype=torch.long)
++        if env_idx.ndim != 1 or env_idx.unique().numel() != env_idx.numel():
++            raise ValueError("env_idx must be a one-dimensional list of unique IDs")
++        if ((env_idx < 0) | (env_idx >= self.num_envs)).any():
++            raise ValueError("env_idx contains an out-of-range environment ID")
++        if env_idx.numel() == 0:
++            return self._wrap_obs(), {}
++        if self.current_obs is None and not reset_all:
++            raise ValueError("Call reset() without env_idx before a partial reset")
+ 
+         # Handle first reset with fixed reset state ids
+         if self.is_start:
+             if self.use_fixed_reset_state_ids:
+-                episode_indices = self.reset_state_ids
++                if episode_indices is None:
++                    episode_indices = self.reset_state_ids[env_idx]
+             self._is_start = False
+ 
+-        num_envs = self.num_envs
++        num_envs = env_idx.numel()
+         if len(self.dataset) < num_envs:
+             raise ValueError(
+                 f"Not enough episodes in dataset. Found {len(self.dataset)}, need {num_envs}"
+@@ -284,6 +344,11 @@ class WanEnv(BaseWorldEnv):
+             # Convert to numpy if tensor
+             if isinstance(episode_indices, torch.Tensor):
+                 episode_indices = episode_indices.cpu().numpy()
++        episode_indices = np.asarray(episode_indices)
++        if episode_indices.shape != (num_envs,):
++            raise ValueError(
++                "episode_indices must contain one ID per reset environment"
++            )
+ 
+         # Load first frame from each selected episode
+         img_tensors = []
+@@ -291,7 +356,7 @@ class WanEnv(BaseWorldEnv):
+         init_ee_poses = []
+         condition_actions = []
+ 
+-        for env_idx, episode_idx in enumerate(episode_indices):
++        for episode_idx in episode_indices:
+             # Get episode data from dataset wrapper
+             episode_data = self.dataset[episode_idx]
+ 
+@@ -384,50 +449,38 @@ class WanEnv(BaseWorldEnv):
+ 
+         # Reshape to [num_envs, 3, 1, condition_frame_length, H, W] for compatibility
+         # [8, 3, 1, 5, 256, 256]
+-        self.current_obs = stacked_imgs.unsqueeze(2).to(self.device)
+-        self.condition_action = torch.stack(condition_actions, dim=0).to(self.device)
+-
+-        num_envs, c, v, t, h, w = self.current_obs.shape
+-        assert t == self.condition_frame_length, (
+-            f"Unexpected current_obs shape: {self.current_obs.shape}, expected {num_envs, c, v, self.condition_frame_length, h, w}"
+-        )
++        reset_obs = stacked_imgs.unsqueeze(2)
++        reset_actions = torch.stack(condition_actions, dim=0).to(self.device)
++        if reset_all:
++            self.current_obs = reset_obs
++            self.condition_action = reset_actions
++        else:
++            # Keep the common history length while replacing only reset rows.
++            # The last condition_frame_length frames are the new episode history;
++            # earlier padding is never used as action-conditioning history.
++            history_length = self.current_obs.shape[3]
++            padded_obs = (
++                reset_obs[:, :, :, :1]
++                .expand(-1, -1, -1, history_length, -1, -1)
++                .clone()
++            )
++            padded_obs[:, :, :, -self.condition_frame_length :] = reset_obs
++            self.current_obs[env_idx] = padded_obs.to(self.current_obs.dtype)
++            self.condition_action[env_idx] = reset_actions.to(
++                self.condition_action.dtype
++            )
+ 
+         # Fill image queues for each environment with per-frame tensors [C, 1, H, W]
+-        for env_idx in range(num_envs):
++        for row, target_idx in enumerate(env_idx.tolist()):
+             frames = [
+-                self.current_obs[env_idx, :, 0, t_idx : t_idx + 1, :, :]
++                reset_obs[row, :, 0, t_idx : t_idx + 1, :, :]
+                 for t_idx in range(self.condition_frame_length)
+             ]
+-            self.image_queue[env_idx] = frames
++            self.image_queue[target_idx] = frames
++            self.task_descriptions[target_idx] = task_descriptions[row]
++            self.init_ee_poses[target_idx] = init_ee_poses[row]
+ 
+-        self._reset_metrics()
+-
+-        # Initialize action buffer (if needed)
+-        # But we'll keep it for compatibility
+-        if hasattr(self.cfg, "action_dim"):
+-            action_dim = self.cfg.action_dim
+-        else:
+-            action_dim = 7  # Default for LIBERO
+-
+-        # Initialize with zeros or from init_ee_pose
+-        init_actions = []
+-        for init_ee_pose in init_ee_poses:
+-            if init_ee_pose is not None:
+-                init_action = init_ee_pose.flatten()
+-                # Pad or truncate to action_dim
+-                if len(init_action) < action_dim:
+-                    init_action = np.pad(
+-                        init_action, (0, action_dim - len(init_action))
+-                    )
+-                elif len(init_action) > action_dim:
+-                    init_action = init_action[:action_dim]
+-            else:
+-                init_action = np.zeros(action_dim, dtype=np.float32)
+-            init_actions.append(init_action)
+-
+-        # Store init_ee_poses
+-        self.task_descriptions = task_descriptions
+-        self.init_ee_poses = init_ee_poses
++        self._reset_metrics(env_idx)
+ 
+         # Wrap observation to match libero_env format
+         extracted_obs = self._wrap_obs()
+@@ -439,6 +492,7 @@ class WanEnv(BaseWorldEnv):
+     def step(self, actions=None, auto_reset=True):
+         raise NotImplementedError("step in Wan Env is not impl, use chunk_step instead")
+ 
++    @torch.no_grad()
+     def _infer_next_chunk_rewards(self):
+         """Predict next reward using the reward model"""
+         if self.reward_model is None:
+@@ -464,7 +518,7 @@ class WanEnv(BaseWorldEnv):
+ 
+             rewards = self.reward_model.predict_rew(extract_chunk_obs)
+             rewards = rewards.reshape(self.num_envs, self.chunk)
+-        elif self.cfg.reward_model.type == "TaskEmbedResnetRewModel":
++        elif self.cfg.reward_model.type in ("TaskEmbedResnetRewModel", "TaskEmbedLibero10"):
+             extract_chunk_obs = extract_chunk_obs[
+                 :, -self.chunk :, :, :, :, :
+             ]  # [num_envs, chunk, 3, v, h, w]
+@@ -552,7 +606,17 @@ class WanEnv(BaseWorldEnv):
+             "batch_size": B,
+         }
+ 
+-        output = self.pipe(**kwargs)
++        inference_batch = int(self.cfg.get("wm_inference_batch_size", num_envs))
++        if inference_batch <= 0:
++            raise ValueError("wm_inference_batch_size must be positive")
++        output = []
++        for offset in range(0, num_envs, inference_batch):
++            end = min(offset + inference_batch, num_envs)
++            inputs = dict(kwargs)
++            for key in ("input_image", "input_image4", "action"):
++                inputs[key] = kwargs[key][offset:end]
++            inputs["batch_size"] = end - offset
++            output.extend(self.pipe(**inputs))
+         for env_idx in range(num_envs):
+             frames = []
+             for img in output[env_idx]:
+@@ -641,7 +705,8 @@ class WanEnv(BaseWorldEnv):
+             "main_images": full_image,  # [num_envs, H, W, 3]
+             "wrist_images": None,  # Not available in world model
+             "states": states,  # [num_envs, 16]
+-            "task_descriptions": task_descriptions,  # list of strings
++            # A later partial reset must not mutate the saved terminal observation.
++            "task_descriptions": list(task_descriptions),
+         }
+ 
+         return obs
+@@ -651,7 +716,7 @@ class WanEnv(BaseWorldEnv):
+         final_obs = extracted_obs
+         final_info = infos
+ 
+-        extracted_obs, infos = self.reset()
++        extracted_obs, infos = self.reset(env_idx=dones.nonzero(as_tuple=True)[0])
+ 
+         infos["final_observation"] = final_obs
+         infos["final_info"] = final_info
+@@ -697,27 +762,24 @@ class WanEnv(BaseWorldEnv):
+         raw_chunk_truncations = torch.zeros(
+             self.num_envs, self.chunk, dtype=torch.bool, device=self.device
+         )
+-        truncations = torch.tensor(self.elapsed_steps >= self.cfg.max_episode_steps).to(
+-            self.device
++        # Record success before optionally suppressing termination for fixed-length
++        # rollouts. Never bootstrap a true success, including at the time limit.
++        infos = self._record_metrics(
++            chunk_rewards_tensors.sum(dim=1), estimated_success, {}
+         )
+-
+-        if truncations.any():
+-            raw_chunk_truncations[:, -1] = truncations
+-
++        if self.ignore_terminations:
++            raw_chunk_terminations.zero_()
+         past_terminations = raw_chunk_terminations.any(dim=1)
++        raw_chunk_truncations[:, -1] = (
++            self.elapsed_steps >= self.cfg.max_episode_steps
++        ) & ~past_terminations
+         past_truncations = raw_chunk_truncations.any(dim=1)
+         past_dones = torch.logical_or(past_terminations, past_truncations)
+ 
+         if past_dones.any() and self.auto_reset:
+             extracted_obs, infos = self._handle_auto_reset(
+-                past_dones, extracted_obs, {}
++                past_dones, extracted_obs, infos
+             )
+-        else:
+-            infos = {}
+-
+-        infos = self._record_metrics(
+-            chunk_rewards_tensors.sum(dim=1), past_terminations, infos
+-        )
+ 
+         chunk_terminations = torch.zeros_like(raw_chunk_terminations)
+         chunk_terminations[:, -1] = past_terminations
+@@ -742,6 +804,7 @@ class WanEnv(BaseWorldEnv):
+         self.reward_model = self.reward_model.to("cpu")
+         self.current_obs = recursive_to_device(self.current_obs, "cpu")
+         self.prev_step_reward = self.prev_step_reward.cpu()
++        self.elapsed_steps = self.elapsed_steps.cpu()
+         self.reset_state_ids = self.reset_state_ids.cpu()
+         if self.record_metrics:
+             self.success_once = self.success_once.cpu()
+@@ -758,12 +821,16 @@ class WanEnv(BaseWorldEnv):
+         self.reward_model = self.reward_model.to(self.device)
+         self.current_obs = recursive_to_device(self.current_obs, self.device)
+         self.prev_step_reward = self.prev_step_reward.to(self.device)
++        self.elapsed_steps = self.elapsed_steps.to(self.device)
+         self.reset_state_ids = self.reset_state_ids.to(self.device)
+         if self.record_metrics:
+             self.success_once = self.success_once.to(self.device)
+             self.returns = self.returns.to(self.device)
+         self._is_offloaded = False
+ 
++    def close(self):
++        """Nothing to release: the WM and reward model live in this process (called by the hybrid env)."""
++
+     def get_state(self) -> bytes:
+         """Serialize runtime state to CPU bytes buffer for offload."""
+         env_state = {
+@@ -772,7 +839,7 @@ class WanEnv(BaseWorldEnv):
+             else None,
+             "task_descriptions": self.task_descriptions,
+             "init_ee_poses": self.init_ee_poses,
+-            "elapsed_steps": self.elapsed_steps,
++            "elapsed_steps": self.elapsed_steps.cpu(),
+             "prev_step_reward": self.prev_step_reward.cpu(),
+             "_is_start": self._is_start,
+             "reset_state_ids": self.reset_state_ids.cpu(),
+@@ -842,3 +909,13 @@ if __name__ == "__main__":
+         o, r, te, tr, infos = env.chunk_step(
+             zeros_actions[:, i * chunk_steps : (i + 1) * chunk_steps, :]
+         )
++
++
++class _NoStartFrames:
++    """Placeholder dataset of length one; the hybrid env replaces it before any reset."""
++
++    def __len__(self):
++        return 1
++
++    def __getitem__(self, index):
++        raise IndexError("no start-frame bank: use the hybrid env or set initial_image_path")
+diff --git a/rlinf/runners/embodied_runner.py b/rlinf/runners/embodied_runner.py
+index 3a4ec7f..3593165 100644
+--- a/rlinf/runners/embodied_runner.py
++++ b/rlinf/runners/embodied_runner.py
+@@ -15,6 +15,8 @@
+ import logging
+ import os
+ import queue
++import re
++import shutil
+ import threading
+ import time
+ from collections import defaultdict
+@@ -175,6 +177,13 @@ class EmbodiedRunner:
+ 
+         resume_dir = self.cfg.runner.get("resume_dir", None)
+         if resume_dir is None:
++            if self.cfg.runner.get("eval_before_train", False):
++                self.update_rollout_weights()
++                metrics = self.evaluate()
++                self.metric_logger.log(
++                    data={f"baseline/{key}": value for key, value in metrics.items()},
++                    step=0,
++                )
+             return
+ 
+         self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
+@@ -652,6 +661,22 @@ class EmbodiedRunner:
+         actor_save_path = os.path.join(base_output_dir, "actor")
+         os.makedirs(actor_save_path, exist_ok=True)
+         self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
++        self._prune_checkpoints(os.path.dirname(base_output_dir))
++
++    def _prune_checkpoints(self, ckpt_root: str):
++        """runner.max_ckpt_to_keep = N > 0: keep only the N newest complete global_step_* dirs."""
++        keep = int(self.cfg.runner.get("max_ckpt_to_keep", 0) or 0)
++        if keep <= 0:
++            return
++        steps = sorted(
++            int(m.group(1))
++            for d in os.listdir(ckpt_root)
++            if (m := re.fullmatch(r"global_step_(\d+)", d))
++            and os.path.exists(os.path.join(ckpt_root, d, "actor", "dcp_checkpoint", ".metadata"))
++        )
++        for step in steps[:-keep]:
++            self.logger.info(f"Removing old checkpoint global_step_{step} (keeping {keep}).")
++            shutil.rmtree(os.path.join(ckpt_root, f"global_step_{step}"), ignore_errors=True)
+ 
+     def set_max_steps(self):
+         self.num_steps_per_epoch = 1
+diff --git a/rlinf/scheduler/collective/multi_channel_pg.py b/rlinf/scheduler/collective/multi_channel_pg.py
+index 290ca41..5722cf5 100644
+--- a/rlinf/scheduler/collective/multi_channel_pg.py
++++ b/rlinf/scheduler/collective/multi_channel_pg.py
+@@ -13,11 +13,14 @@
+ # limitations under the License.
+ 
+ import logging
++import os
++import threading
+ from datetime import timedelta
+ from typing import Optional
+ 
+ import torch
+ import torch.distributed as dist
++from torch.torch_version import TorchVersion
+ 
+ from ..hardware import AcceleratorType, AcceleratorUtil
+ from .async_work import AsyncCollWork, AsyncWork
+@@ -66,6 +69,16 @@ class MultiChannelProcessGroup:
+ 
+     """
+ 
++    # Before torch 2.7, several c10d constructors are pybind factories bound with
++    # call_guard<gil_scoped_release>. pybind registers the new Python object inside
++    # that guard, so registration runs without the GIL and races with any other
++    # thread creating or freeing a pybind object (pybind/pybind11#5473). Plain
++    # py::init<...> constructors register after the GIL is reacquired.
++    _C10D_FACTORY_INIT_RELEASES_GIL = TorchVersion(torch.__version__) < (2, 7)
++
++    _base_pg_options: dict[tuple[str, timedelta], "dist.ProcessGroup.Options"] = {}
++    _base_pg_options_lock = threading.Lock()
++
+     def __init__(
+         self,
+         cur_rank: int,
+@@ -806,15 +819,9 @@ class MultiChannelProcessGroup:
+                 return GroupMember.NON_GROUP_MEMBER, None
+ 
+         prefix_store = PrefixStore(f"{group_name}/", store)
+-        if hasattr(ProcessGroup, "Options"):
+-            # Torch 2.7 removed Options
+-            base_pg_options = ProcessGroup.Options(backend=str(backend))
+-            base_pg_options._timeout = timeout
+-            pg: ProcessGroup = ProcessGroup(
+-                prefix_store, group_rank, group_size, base_pg_options
+-            )
+-        else:
+-            pg: ProcessGroup = ProcessGroup(prefix_store, group_rank, group_size)
++        pg = MultiChannelProcessGroup._create_process_group_base(
++            prefix_store, group_rank, group_size, str(backend), timeout
++        )
+         if device_id:
+             pg.bound_device_id = device_id
+         backend_config = BackendConfig(backend)
+@@ -837,25 +844,19 @@ class MultiChannelProcessGroup:
+                     return GroupMember.NON_GROUP_MEMBER, None
+                 # create new process group with accurate rank and size
+                 if pg.rank() == -1 and pg.size() == -1:
+-                    if hasattr(ProcessGroup, "Options"):
+-                        pg = ProcessGroup(
+-                            backend_prefix_store,
+-                            backend_class.rank(),
+-                            backend_class.size(),
+-                            base_pg_options,
+-                        )
+-                    else:
+-                        pg = ProcessGroup(
+-                            backend_prefix_store,
+-                            backend_class.rank(),
+-                            backend_class.size(),
+-                        )
++                    pg = MultiChannelProcessGroup._create_process_group_base(
++                        backend_prefix_store,
++                        backend_class.rank(),
++                        backend_class.size(),
++                        str(backend),
++                        timeout,
++                    )
+             elif backend_str == Backend.GLOO:
+                 # TODO: remove this check after lazy initialization is supported
+                 # if pg_options is not None:
+                 #     raise RuntimeError("GLOO options not supported")
+-                backend_class = ProcessGroupGloo(
+-                    backend_prefix_store, group_rank, group_size, timeout=timeout
++                backend_class = MultiChannelProcessGroup._create_gloo_backend(
++                    backend_prefix_store, group_rank, group_size, timeout
+                 )
+                 backend_type = ProcessGroup.BackendType.GLOO
+             elif backend_str == Backend.NCCL:
+@@ -997,3 +998,58 @@ class MultiChannelProcessGroup:
+         _world.tags_to_pg.setdefault(pg_tag, []).append(pg)
+         _world.pg_to_tag[pg] = pg_tag
+         return pg, prefix_store
++
++    @staticmethod
++    def _create_process_group_base(
++        store: dist.Store,
++        rank: int,
++        size: int,
++        backend: str,
++        timeout: timedelta,
++    ) -> dist.ProcessGroup:
++        """Construct the backend-less ProcessGroup wrapper.
++
++        ``ProcessGroup.Options`` (torch < 2.6) has only a factory constructor, so
++        one instance per ``(backend, timeout)`` is built and shared; the wrapper
++        only reads it. The wrapper constructor itself is a plain constructor.
++        """
++        if not hasattr(dist.ProcessGroup, "Options"):
++            return dist.ProcessGroup(store, rank, size)
++        with MultiChannelProcessGroup._base_pg_options_lock:
++            options = MultiChannelProcessGroup._base_pg_options.get((backend, timeout))
++            if options is None:
++                options = dist.ProcessGroup.Options(backend=backend)
++                options._timeout = timeout
++                MultiChannelProcessGroup._base_pg_options[(backend, timeout)] = options
++        return dist.ProcessGroup(store, rank, size, options)
++
++    @staticmethod
++    def _create_gloo_backend(
++        store: dist.Store, rank: int, size: int, timeout: timedelta
++    ) -> "dist.ProcessGroupGloo":
++        """Construct a Gloo backend through a constructor that registers under the GIL.
++
++        On torch < 2.7 this replaces the ``timeout=`` factory overload with the
++        plain ``(store, rank, size, options)`` overload and builds the same options
++        the factory would: devices from ``GLOO_SOCKET_IFNAME`` or the default
++        device, two threads per device. The constructor still connects to peers
++        without the GIL, so no lock is held while waiting for another rank.
++        """
++        from torch.distributed.distributed_c10d import ProcessGroupGloo
++
++        if not MultiChannelProcessGroup._C10D_FACTORY_INIT_RELEASES_GIL:
++            return ProcessGroupGloo(store, rank, size, timeout=timeout)
++
++        options = ProcessGroupGloo._Options()
++        options._timeout = timeout
++        ifname = os.environ.get("GLOO_SOCKET_IFNAME", "")
++        if len(ifname) > 1:
++            # c10d::split drops the empty field after a trailing comma.
++            options._devices = [
++                ProcessGroupGloo.create_device(interface=name)
++                for name in ifname.removesuffix(",").split(",")
++            ]
++        else:
++            options._devices = [ProcessGroupGloo.create_default_device()]
++        options._threads = len(options._devices) * 2
++        return ProcessGroupGloo(store, rank, size, options)
+diff --git a/rlinf/workers/actor/embodied_fsdp_actor_worker.py b/rlinf/workers/actor/embodied_fsdp_actor_worker.py
+index 21f34b4..291de64 100644
+--- a/rlinf/workers/actor/embodied_fsdp_actor_worker.py
++++ b/rlinf/workers/actor/embodied_fsdp_actor_worker.py
+@@ -312,14 +312,39 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
+         advantages_and_returns = calculate_adv_and_returns(**kwargs)
+ 
+         self.rollout_batch.update(advantages_and_returns)
++        hybrid_metrics = self._weight_hybrid_wm_advantages()
+         if kwargs["loss_mask"] is not None:
+             self.rollout_batch.update({"loss_mask": kwargs["loss_mask"]})
+         if kwargs["loss_mask_sum"] is not None:
+             self.rollout_batch.update({"loss_mask_sum": kwargs["loss_mask_sum"]})
+ 
+         rollout_metrics = compute_rollout_metrics(self.rollout_batch)
++        rollout_metrics.update(hybrid_metrics)
+         return rollout_metrics
+ 
++    def _weight_hybrid_wm_advantages(self) -> dict[str, torch.Tensor]:
++        """Hybrid sim+WM env: scale WM-rollout advantages by ``algorithm.wm_adv_weight`` (w).
++
++        Groups never mix sources (per-source normalization), so this equals L_env + w * L_wm
++        for the clipped objective, which is positively homogeneous in the advantage.
++        """
++        forward_inputs = self.rollout_batch.get("forward_inputs", {})
++        is_sim = forward_inputs.pop("hybrid_is_sim", None)
++        if is_sim is None:
++            return {}
++        is_sim = is_sim[0].bool()  # constant over time: [batch]
++        advantages = self.rollout_batch["advantages"]
++        assert advantages.shape[1] == is_sim.shape[0], (advantages.shape, is_sim.shape)
++        wm_weight = float(self.cfg.algorithm.get("wm_adv_weight", 1.0))
++        scale = torch.where(is_sim, 1.0, wm_weight).to(advantages)
++        self.rollout_batch["advantages"] = advantages * scale.view(
++            1, -1, *([1] * (advantages.dim() - 2))
++        )
++        return {
++            "hybrid/sim_fraction": is_sim.float().mean(),
++            "hybrid/wm_adv_weight": torch.tensor(wm_weight),
++        }
++
+     @Worker.timer("actor/compute_opd_teacher_logprobs")
+     def compute_opd_teacher_logprobs(self) -> None:
+         assert self.rollout_batch.get("teacher_logprobs", None) is None, (
+diff --git a/rlinf/workers/env/env_worker.py b/rlinf/workers/env/env_worker.py
+index 40358e6..4a3214e 100644
+--- a/rlinf/workers/env/env_worker.py
++++ b/rlinf/workers/env/env_worker.py
+@@ -538,10 +538,13 @@ class EnvWorker(Worker):
+                     for key in infos["episode"]:
+                         env_info[key] = infos["episode"][key].cpu()
+         elif chunk_dones.any():
+-            if "final_info" in infos:
++            if "final_info" in infos and "episode" in infos["final_info"]:
+                 final_info = infos["final_info"]
+                 for key in final_info["episode"]:
+                     env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
++            elif "episode" in infos:
++                for key in infos["episode"]:
++                    env_info[key] = infos["episode"][key][chunk_dones[:, -1]].cpu()
+ 
+         intervene_actions = (
+             infos["intervene_action"] if "intervene_action" in infos else None
+@@ -550,7 +553,11 @@ class EnvWorker(Worker):
+         rlt_switch_flags = (
+             infos["rlt_switch_flags"] if "rlt_switch_flags" in infos else None
+         )
+-        if self.cfg.env.train.auto_reset and chunk_dones.any():
++        if (
++            self.cfg.env.train.auto_reset
++            and chunk_dones.any()
++            and "final_info" in infos
++        ):
+             if "intervene_action" in infos["final_info"]:
+                 intervene_actions = infos["final_info"]["intervene_action"]
+                 intervene_flags = infos["final_info"]["intervene_flag"]
+@@ -779,6 +786,13 @@ class EnvWorker(Worker):
+         adjusted_rewards[:, -1] += self.cfg.algorithm.gamma * final_values
+         return adjusted_rewards
+ 
++    def _tag_hybrid_source(self, stage_id, forward_inputs):
++        """Attach the per-env sim/WM flag so the actor can weight WM advantages."""
++        is_sim = get_env_attr(self.env_list[stage_id], "is_sim")
++        if is_sim is None or not forward_inputs:
++            return forward_inputs
++        return {**forward_inputs, "hybrid_is_sim": is_sim.clone()}
++
+     def finish_rollout(self, mode="train"):
+         # reset
+         if mode == "train":
+@@ -1187,7 +1201,9 @@ class EnvWorker(Worker):
+                             if self.collect_prev_infos
+                             else None
+                         ),
+-                        forward_inputs=policy_output.forward_inputs,
++                        forward_inputs=self._tag_hybrid_source(
++                            stage_id, policy_output.forward_inputs
++                        ),
+                         versions=policy_output.versions,
+                         dones=env_output.dones,
+                         truncations=env_output.truncations,
+@@ -1339,7 +1355,9 @@ class EnvWorker(Worker):
+                     prev_values=(
+                         policy_output.prev_values if self.collect_prev_infos else None
+                     ),
+-                    forward_inputs=final_forward_inputs,
++                    forward_inputs=self._tag_hybrid_source(
++                        stage_id, final_forward_inputs
++                    ),
+                     versions=policy_output.versions,
+                     dones=env_output.dones,
+                     truncations=env_output.truncations,

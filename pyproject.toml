@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recal-vla"
+version = "0.1.0"
+description = "ReCal-VLA: replay-calibrated hybrid GRPO for VLA post-training with world-model rollouts"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools]
+packages = ["recal_vla", "recal_vla.envs"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["B905"]  # zip() without strict=: lengths are equal by construction
+
+[tool.ruff.lint.isort]
+known-first-party = ["recal_vla"]
