@@ -1,32 +1,7 @@
 # Copyright 2026 The ReCal-VLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
-"""Replay-based advantage calibration.
-
-At a stage end the world model replays held-out environment groups: same initial frame,
-same recorded actions. Each replayed group gives two outcome vectors of length M (the group
-size): ``y_true`` from the environment and ``y_wm`` judged by the WM's reward model. Both are
-normalized within the group as in GRPO, giving ``b`` (environment) and ``a`` (WM) advantages.
-Two regression slopes through the origin summarize how well WM advantages track environment
-advantages:
-
-    kappa  = sum(a * b) / sum(b * b)   reverse slope: how much of an environment update the WM
-                                       reproduces
-    lambda = sum(a * b) / sum(a * a)   forward slope: the MSE-optimal scale of a WM advantage
-
-Groups with all-equal outcomes have zero advantage and add nothing to either sum.
-"""
+"""Replay-based advantage calibration: the slopes kappa and lambda."""
 
 import math
 from collections.abc import Iterable, Sequence
@@ -43,9 +18,10 @@ def group_advantage(outcomes: Sequence[float]) -> list[float]:
 
 
 def replay_slopes(rows: Iterable[dict]) -> tuple[float | None, float | None]:
-    """(kappa, lambda) over replay rows ``{"y_true": [...], "y_wm": [...]}``.
+    """(kappa, lambda) = (sum ab / sum b^2, sum ab / sum a^2) over the rows' group advantages.
 
-    Returns (None, None) when nothing was measured (every replayed group constant).
+    ``b`` and ``a`` are the group-normalized ``y_true`` and ``y_wm`` of each row. Returns
+    (None, None) when every replayed group is constant.
     """
     ab = aa = bb = 0.0
     for row in rows:

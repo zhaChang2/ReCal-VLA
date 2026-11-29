@@ -2,12 +2,8 @@
 # Copyright 2026 The ReCal-VLA Authors.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Download the released checkpoints used by ReCal-VLA (see the acknowledgements in README.md):
-#   <assets>/wm/<suite>    Wan world model + reward model of each LIBERO suite
-#   <assets>/sft/<suite>   one-trajectory SFT OpenVLA-OFT policy of each suite
-#
+# Download the world models (wm/<suite>) and one-trajectory SFT policies (sft/<suite>); needs huggingface-cli.
 #   bash scripts/download_assets.sh <assets dir> [spatial object goal long]
-# Needs huggingface-cli (pip install -U huggingface_hub). Then export RECAL_ASSETS=<assets dir>.
 set -euo pipefail
 OUT=${1:?assets dir}; shift
 SUITES=("$@"); ((${#SUITES[@]})) || SUITES=(spatial object goal long)

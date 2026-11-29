@@ -1,28 +1,9 @@
 # Copyright 2026 The ReCal-VLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
-"""Replay held-out environment groups through one world model (stage-end calibration data).
+"""Replay held-out environment groups through a world model (stage-end calibration data).
 
-The WM refresh never trains on the held-out env worker (``--held-out``, default ``w07``). Each of
-its dumped groups gives the first environment frame, the instruction and the recorded actions; the
-WM renders the episode open loop from them and its reward model judges success. One jsonl row per
-group: ``{"y_true": [...], "y_wm": [...], "task_id", "path", "slot", "version"}``. Newest stage
-first, so a time limit drops the oldest groups. No new environment interaction is needed.
-
-Needs the base framework prepared by scripts/setup.sh on PYTHONPATH (see README).
-
-usage: python -m recal_vla.replay --config <run config.yaml> --dump <sim_dump> --wm <WM dir>
+usage: python -m recal_vla.replay --config <config.yaml> --dump <sim_dump> --wm <WM dir>
            --name <version> --out <jsonl> --minutes M [--part I --parts K]
 """
 
@@ -82,8 +63,7 @@ def build_env(config: str, wm_dir: str, group_size: int):
 
 
 def replay(env, group: dict, frame_dataset, group_size: int) -> list[bool]:
-    """WM success judgment of every rollout of one group, replayed open loop from its first
-    frame."""
+    """WM success judgment of each rollout of a group, replayed open loop from its first frame."""
     import torch
 
     rgb = np.load(os.path.join(group["path"], "rgb.npy"), mmap_mode="r")

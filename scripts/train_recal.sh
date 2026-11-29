@@ -6,15 +6,6 @@
 #
 #   bash scripts/train_recal.sh <suite: spatial|object|goal|long> <run dir> [mode: recal|uniform|fixed]
 #
-# Every stage of STAGE_STEPS GRPO steps:
-#   1. train with the stage's route (environment fraction, per-task environment probability, WM weight w);
-#      every environment group is dumped to <run>/sim_dump/seg<END>;
-#   2. (optional) refresh the WM on the new environment episodes (never on the held-out worker);
-#   3. replay the held-out worker's groups through the WM that serves the next stage -> kappa, lambda;
-#   4. write the next route (python -m recal_vla.allocation next).
-# The first stage is the 1:1 layout with w = 1. Rerunning the same command resumes from the newest complete
-# checkpoint and redoes an interrupted stage end.
-#
 # Modes: recal (ReCal-VLA), uniform (no per-task allocation), fixed (Fixed Hybrid 1:1 + task-weighted states).
 #
 # Environment:
@@ -32,9 +23,7 @@
 {
 set -euo pipefail
 
-# ----------------------------------------------------------------------------------------------------------
 # Arguments and settings
-# ----------------------------------------------------------------------------------------------------------
 SUITE=${1:?suite: spatial|object|goal|long}
 RUN=${2:?run directory}
 MODE=${3:-recal}
@@ -81,9 +70,7 @@ export LIBERO_TYPE=${LIBERO_TYPE:-standard} ROBOT_PLATFORM=LIBERO MUJOCO_GL=egl 
 export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export RAY_memory_monitor_refresh_ms=0
 
-# ----------------------------------------------------------------------------------------------------------
 # Helpers
-# ----------------------------------------------------------------------------------------------------------
 log() { echo "[$(date -Is)] $*" | tee -a "$RUN/stages.log"; }
 route_file() { printf '%s/seg%03d.json' "$ROUTES" "$1"; }
 complete_ckpt() { test -f "$CKPT/global_step_$1/actor/dcp_checkpoint/.metadata"; }
@@ -114,10 +101,8 @@ link_wm() {
     mv "$tmp" "$1"
 }
 
-# ----------------------------------------------------------------------------------------------------------
 # Stage end, part 1: the WM serving the stage after step $1
 # (fine-tuned on the new environment episodes, or the released one)
-# ----------------------------------------------------------------------------------------------------------
 refresh_wm() {
     local END=$1 CUR NEXT DS OUT
     CUR=$(wm_of_stage $((END - SEG))) NEXT=$WMS/wm_v$END DS=$WMS/data_v$END OUT=$WMS/train_v$END
@@ -155,9 +140,7 @@ PY
     log "WM refreshed step=$END path=$NEXT"
 }
 
-# ----------------------------------------------------------------------------------------------------------
 # Stage end, part 2: replay the held-out groups of every stage so far through the WM serving the next stage
-# ----------------------------------------------------------------------------------------------------------
 replay_wm() {
     local END=$1 WORK=$WMS/replay_v$END g PIDS=()
     [[ -f $WORK/rows.jsonl ]] && return 0
@@ -175,9 +158,7 @@ replay_wm() {
     log "replay through wm_v$END: $(wc -l < "$WORK/rows.jsonl") held-out groups"
 }
 
-# ----------------------------------------------------------------------------------------------------------
 # Stage loop
-# ----------------------------------------------------------------------------------------------------------
 [[ -f $(route_file "$SEG") ]] \
     || "$PY" -m recal_vla.allocation init --out "$(route_file "$SEG")" --rollout-epoch "$EPOCHS"
 for ((END = SEG; END <= TOTAL; END += SEG)); do

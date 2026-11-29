@@ -1,34 +1,13 @@
 # Copyright 2026 The ReCal-VLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
 """LIBERO simulator and Wan world model side by side, sharing initial states.
 
-Env layout per worker: ``[sim groups | WM groups]``. WM group ``g`` starts from the t0 frame
-that the simulator rendered for sim group ``g % num_sim_groups``, so every WM group has a
-paired simulator group on the same initial state. GRPO groups are contiguous blocks of
-``group_size`` envs, so they never mix sources (per-source normalization).
-
-Routed layout (``route.file`` set; ReCal-VLA): one initial state per worker and rollout epoch.
-The route file is written at every stage boundary by ``recal_vla.allocation`` and holds, per
-task t, ``p_wm[t] = 1 - s_t / 2`` where ``s_t`` is the per-task environment probability. A
-state of task t collects its simulator group with probability ``s_t = 2 (1 - p_wm[t])`` (plus
-its paired WM group), otherwise it runs two WM groups. ``task_prob`` (optional) draws the
-training states by task instead of uniformly (the Fixed-Hybrid + task-balancing control).
-
-``dump_sim_dir`` writes every simulator group as episodes in the WM-trainer layout
-(``<dir>/w<rank>/ep<k>/{rgb,actions,success}.npy, meta.json``): the data of the WM refresh and
-of the stage-end replay calibration.
+Per worker the envs are ``[sim groups | WM groups]``; WM group ``g`` starts from the first frame of
+sim group ``g % num_sim_groups``. With a route file (written by ``recal_vla.allocation``), each
+state runs its sim group with probability ``s_t = 2 (1 - p_wm[t])`` and otherwise two WM groups.
+``dump_sim_dir`` writes the sim episodes in the WM-trainer layout
+(``<dir>/w<rank>/ep<k>/{rgb,actions,success}.npy, meta.json``).
 """
 
 import json
@@ -44,7 +23,6 @@ from rlinf.envs.world_model.world_model_wan_env import WanEnv
 
 __all__ = ["HybridLiberoWanEnv"]
 
-# Keys shared by both sub-envs; the hybrid config is the single source of truth.
 _SHARED_KEYS = (
     "group_size",
     "auto_reset",
@@ -80,12 +58,7 @@ class _FrameDataset:
 
 
 class HybridLiberoWanEnv:
-    """One env worker's LIBERO simulator block and Wan WM block, exposed as one batched env.
-
-    Envs ``[0, num_sim_envs)`` are simulator envs and the rest are WM envs; ``is_sim`` marks them
-    for the per-source advantage weight. The interface (``reset``, ``chunk_step``, ``offload``,
-    ``onload``, ``is_start``, ...) is the one the framework's env worker expects.
-    """
+    """One worker's simulator and WM blocks as one batched env; ``is_sim`` marks the simulator."""
 
     def __init__(self, cfg, num_envs, seed_offset, total_num_processes, worker_info):
         self.cfg = cfg
@@ -100,7 +73,6 @@ class HybridLiberoWanEnv:
                 assert len(self._task_prob) == len(self._route) and self._task_prob.min() >= 0, (
                     self._task_prob
                 )
-            # one stream per (seed, worker, stage): a rerun of a stage draws the same layout
             self._route_rng = np.random.default_rng(
                 [int(cfg.get("seed", 0)), seed_offset, int(route.get("segment", 0))]
             )
@@ -115,7 +87,6 @@ class HybridLiberoWanEnv:
         assert cfg.num_sim_groups > 0 and cfg.num_wm_groups > 0
         assert not cfg.auto_reset, "paired starts are only defined per rollout epoch"
         self.num_envs = num_envs
-        # Sim steps in LIBERO subprocesses (pipe wait releases the GIL) while the WM uses the GPU.
         self._pool = ThreadPoolExecutor(1) if cfg.get("parallel_chunk_step", False) else None
 
         sim_cfg, wm_cfg = self._sub_cfg(cfg.sim), self._sub_cfg(cfg.wm)
@@ -131,18 +102,14 @@ class HybridLiberoWanEnv:
             total_num_processes,
             worker_info=worker_info,
         )
-        # Sim group feeding each WM env's start frame.
         wm_group = np.arange(self.num_wm_envs) // self.group_size
         self.wm_source_env = (wm_group % cfg.num_sim_groups) * self.group_size
         self.is_sim = torch.cat([torch.ones(self.num_sim_envs), torch.zeros(self.num_wm_envs)])
-        # Optional dump of the simulator block's episodes as WM fine-tuning / calibration data
-        # (layout: <dir>/w<rank>/ep<k>/{rgb,actions,success}.npy + meta.json).
         dump_dir = cfg.get("dump_sim_dir", None)
         self._dump_dir = Path(dump_dir) / f"w{seed_offset:02d}" if dump_dir else None
         self._dump_frames, self._dump_actions, self._dump_success = None, None, None
         self._dump_meta = None
         self._dump_count = 0
-        # Keep one rollout epoch in every N (whole epochs, so success/failure stay unselected).
         self._dump_every = int(cfg.get("dump_every_n_resets", 1))
         self._num_resets = 0
         if self._dump_dir is not None:
@@ -183,7 +150,6 @@ class HybridLiberoWanEnv:
 
     def _set_routed_layout(self):
         """Draw this epoch's layout: sim + WM group with probability s_t, else two WM groups."""
-        # finish_rollout drew this epoch's state already; its task sets the chance of a sim group
         task = int(self._sim_task_ids()[0])
         active = bool(self._route_rng.random() < 2.0 * (1.0 - self._route[task]))
         self.num_sim_envs = self.group_size if active else 0
@@ -232,7 +198,6 @@ class HybridLiberoWanEnv:
         wm_actions = chunk_actions[n:]
         if self.routed and n == 0:
             obs, rew, term, trunc, infos = self.wm.chunk_step(wm_actions)
-            # A reset renders the shared start; inactive sim groups execute no action chunks.
             return (
                 [obs[-1]],
                 rew,
@@ -264,8 +229,6 @@ class HybridLiberoWanEnv:
                 self._dump_frames.append(_np_uint8(step_obs["main_images"]))
                 self._dump_actions.append(sim_actions[:, i, :7])
                 self._dump_success.append(sim_term[:, i].detach().cpu().numpy().astype(bool))
-            # Write as soon as the episode is complete: the last rollout epoch before a
-            # segment ends is never followed by another reset.
             if len(self._dump_frames) - 1 >= self.cfg.max_episode_steps:
                 self._flush_dump()
         obs = self._merge_obs(sim_obs_list[-1], wm_obs_list[-1])
@@ -319,7 +282,7 @@ class HybridLiberoWanEnv:
         self.wm.onload()
 
     def _flush_dump(self):
-        """Write the finished episode block; tmp dir + rename so readers never see partial files."""
+        """Write the finished episode block (tmp dir + rename: no partial files)."""
         if not self._dump_frames or len(self._dump_frames) < 2:
             return
         final = self._dump_dir / f"ep{self._dump_count:05d}"

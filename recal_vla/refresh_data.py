@@ -1,27 +1,10 @@
 # Copyright 2026 The ReCal-VLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
-"""Training data of one (optional) WM refresh, as symlinks in the WM-trainer layout.
-
-Train: every environment episode dumped since the last refresh (stages after the newest
-``<wm_dir>/decision_seg<N>.json`` marked done), plus a replay of ``--replay-frac`` x that many
-older episodes. Validation: the held-out worker of the recent stages. The held-out worker is never
-used for training, so the replay calibration measures the WM on episodes it has not seen.
+"""Training data of one optional WM refresh, as symlinks in the WM-trainer layout.
 
 usage: python -m recal_vla.refresh_data --dump <sim_dump> --wm-dir <wm> --step N --out <dir>
            [--replay-frac 0.25] [--seed N] [--held-out w07]
-prints a JSON summary (episode-block and trajectory counts).
 """
 
 import argparse

@@ -1,43 +1,11 @@
 # Copyright 2026 The ReCal-VLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
-"""Environment fraction, per-task allocation and WM advantage weight of the next stage (the route).
+"""Route of the next stage: environment fraction, per-task allocation and WM advantage weight.
 
-Inputs: the environment groups dumped in the stage just trained, the replay rows of the WM that
-will serve the next stage, and the previous route.
-
-Per-task signal share. A group of task t is informative when its M outcomes are not all equal
-(a constant group has zero GRPO advantage). With i_t informative groups out of n_t,
-``share_t = (i_t + 1) / (n_t + 2)`` (posterior mean under a uniform prior), so a task with few or
-no environment groups keeps a nonzero share.
-
-Modes (``--mode``):
-  recal        ReCal-VLA. Environment fraction p = clip(1 - kappa, p_min, 1) with
-               p_min = 1 / (stage steps x rollout epochs); per-task environment probability
-               s_t = min(1, c share_t) with c set so that mean_t s_t = p; WM advantage weight
-               w = max(lambda, 0).
-  uniform      Ablation without per-task allocation: s_t = p for every task (same p and w).
-  fixed        Fixed Hybrid (1:1) with task-weighted states: every state runs one environment
-               and one WM group, states drawn by task with probability share_t / sum(share); w = 1.
-
-The hybrid env reads ``p_wm[t] = 1 - s_t / 2`` (a state of task t runs its environment group with
-probability s_t, else two WM groups) and, for ``fixed``, ``task_prob``.
-When the replay measured nothing (all replayed groups constant), the previous mean environment
-probability and weight are kept.
-
-Naming: "sim" in file names and route keys (``sim_dump``, ``sim_prob``) means the environment
-(the LIBERO simulator); "seg<N>" is the stage that ends at GRPO step N.
+Modes: ``recal`` (ReCal-VLA), ``uniform`` (no per-task allocation), ``fixed`` (Fixed Hybrid 1:1
+with task-weighted states). "sim" in file and route-key names means the environment; ``seg<N>``
+is the stage that ends at GRPO step N.
 """
 
 import argparse
@@ -53,11 +21,8 @@ MODES = ("recal", "uniform", "fixed")
 
 
 def task_shares(dump_dir: str, num_tasks: int, group_size: int):
-    """Per-task signal share of one stage, over every worker's environment dumps.
-
-    Returns ``(groups, informative, share)``: per task, the number of environment groups, how many
-    of them were informative (outcomes not all equal), and ``share_t = (i_t + 1) / (n_t + 2)``.
-    """
+    """Per task: environment groups, informative groups (outcomes not all equal), and the share
+    ``(i_t + 1) / (n_t + 2)``, over the stage's environment dumps."""
     groups = [0] * num_tasks
     informative = [0] * num_tasks
     for meta_path in glob.glob(os.path.join(dump_dir, "w*", "ep*", "meta.json")):
@@ -74,10 +39,7 @@ def task_shares(dump_dir: str, num_tasks: int, group_size: int):
 
 
 def fill_to_mean(share: list[float], mean: float) -> list[float]:
-    """Per-task probabilities ``s_t = min(1, c * share_t)`` whose mean is ``mean`` (0 < mean <= 1).
-
-    The scale ``c`` is found by bisection.
-    """
+    """Per-task probabilities ``s_t = min(1, c * share_t)`` with the given mean (c by bisection)."""
     if mean >= 1.0:
         return [1.0] * len(share)
     lo, hi = 0.0, 1.0 / min(share)
@@ -114,22 +76,7 @@ def build_route(
     workers: int = 8,
     group_size: int = 8,
 ) -> dict:
-    """Route of the next stage.
-
-    Args:
-        mode: ``recal``, ``uniform`` or ``fixed`` (see the module docstring).
-        dump_dir: environment dumps of the stage just trained (``<sim_dump>/seg<N>``).
-        rows: replay rows of the WM that serves the next stage (ignored by ``fixed``).
-        previous: route of the stage just trained (fallback when the replay measured nothing).
-        rollout_epoch: rollout epochs per GRPO step.
-        stage_steps: GRPO steps per stage (sets the floor of the environment fraction).
-        num_tasks, workers, group_size: suite and layout sizes.
-
-    Returns:
-        The route dict read by the hybrid env and by ``scripts/train_recal.sh``. The key names
-        (``sim_prob`` = per-task environment probability ``s_t``, ``p_wm``, ``wm_adv_weight`` = w)
-        are part of that interface.
-    """
+    """Route of the next stage (read by the hybrid env and ``scripts/train_recal.sh``)."""
     groups, informative, share = task_shares(dump_dir, num_tasks, group_size)
     route = {
         "mode": mode,
