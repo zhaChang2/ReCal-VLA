@@ -4,6 +4,7 @@ Code for **ReCal-VLA: Sample-Efficient VLA Reinforcement Learning via Replay-Cal
 
 [Project page](https://zhachang2.github.io/ReCal-VLA-page/)
 
+
 <p align="center">
   <img src="docs/method.png" alt="ReCal-VLA overview" width="100%"/>
 </p>
@@ -13,7 +14,7 @@ Code for **ReCal-VLA: Sample-Efficient VLA Reinforcement Learning via Replay-Cal
 ReCal-VLA post-trains a VLA policy with GRPO on a mixture of environment rollouts and world-model (WM)
 rollouts. At the end of each stage, held-out environment actions are replayed through the WM, and two
 regression slopes between WM and environment advantages set the WM advantage weight and the environment
-fraction of the next stage. See the paper for details.
+fraction of the next stage. See the paper for more details.
 
 ## Setup
 
